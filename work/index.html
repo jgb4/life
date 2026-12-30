@@ -2,17 +2,29 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"><title>Life</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap">
-<style>:root{color-scheme:light dark}body{margin:0;background:light-dark(#fff,#0a0a0a)}#gate{min-height:100vh;min-height:100dvh;display:grid;place-content:center;box-sizing:border-box;padding:16px;color:light-dark(#0a0a0a,#fafafa);font:14px/1.5 Geist,system-ui,sans-serif}#gate h1{font-size:18px;font-weight:600;margin:0 0 16px}#gate label{display:block;font-size:13px;font-weight:500;margin-bottom:6px}#gate input,#gate button{font:16px Geist,system-ui,sans-serif;height:40px;border-radius:6px;padding:0 12px;box-sizing:border-box}#gate input{background:transparent;color:inherit;border:1px solid light-dark(#e5e5e5,#2a2a2a);width:min(240px,58vw)}#gate button{background:light-dark(#171717,#fafafa);color:light-dark(#fafafa,#171717);border:0;font-size:14px;font-weight:500;cursor:pointer}#msg{font-size:13px;color:light-dark(#6b6b6b,#a1a1a1);margin:8px 0 0}:focus-visible{outline:2px solid light-dark(#2563eb,#6ea0ff);outline-offset:2px}</style>
-</head><body><div id="gate"><form id="f"><h1>Life</h1><label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password" required autofocus> <button>Open</button><p id="msg" role="status">&nbsp;</p></form></div>
+<style>:root{color-scheme:light dark}body{margin:0;background:light-dark(#fff,#0a0a0a)}#gate{min-height:100vh;min-height:100dvh;display:grid;place-content:center;box-sizing:border-box;padding:16px;color:light-dark(#0a0a0a,#fafafa);font:14px/1.5 Geist,system-ui,sans-serif}#gate[hidden],#wait[hidden]{display:none}#wait{margin:0;padding:16px;color:light-dark(#6b6b6b,#a1a1a1);font:13px/1.5 Geist,system-ui,sans-serif}#gate h1{font-size:18px;font-weight:600;margin:0 0 16px}#gate label{display:block;font-size:13px;font-weight:500;margin-bottom:6px}#gate input,#gate button{font:16px Geist,system-ui,sans-serif;height:40px;border-radius:6px;padding:0 12px;box-sizing:border-box}#gate input{background:transparent;color:inherit;border:1px solid light-dark(#e5e5e5,#2a2a2a);width:min(240px,58vw)}#gate button{background:light-dark(#171717,#fafafa);color:light-dark(#fafafa,#171717);border:0;font-size:14px;font-weight:500;cursor:pointer}#msg{font-size:13px;color:light-dark(#6b6b6b,#a1a1a1);margin:8px 0 0}:focus-visible{outline:2px solid light-dark(#2563eb,#6ea0ff);outline-offset:2px}</style>
+</head><body><p id="wait" role="status" hidden>Opening…</p><div id="gate" hidden><form id="f"><h1>Life</h1><label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password" required> <button>Open</button><p id="msg" role="status">&nbsp;</p></form></div>
 <script>
 (() => {
 // Everything beyond this gate is encrypted. The password never leaves the browser.
-const S = sessionStorage, L = localStorage, te = new TextEncoder(), td = new TextDecoder(), P = 'life-work-';
+const L = localStorage, te = new TextEncoder(), td = new TextDecoder(), P = 'life-work-';
 const un = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); };
 const $ = i => document.getElementById(i);
-let raw, ek, mk, auth, cfg;
-async function useKey(bytes) { raw = bytes; ek = await crypto.subtle.importKey('raw', bytes.slice(0, 32), 'AES-CBC', false, ['encrypt','decrypt']); mk = await crypto.subtle.importKey('raw', bytes.slice(32, 64), {name:'HMAC', hash:'SHA-256'}, false, ['sign','verify']); auth = b64(new Uint8Array(await crypto.subtle.sign('HMAC', mk, te.encode('life-work-sync')))); }
+let ek, mk, auth, cfg;
+async function useKeys(k) { ({ek, mk} = k); auth = b64(new Uint8Array(await crypto.subtle.sign('HMAC', mk, te.encode('life-work-sync')))); }
+async function useBytes(b) { await useKeys({ek: await crypto.subtle.importKey('raw', b.slice(0, 32), 'AES-CBC', false, ['encrypt','decrypt']), mk: await crypto.subtle.importKey('raw', b.slice(32, 64), {name:'HMAC', hash:'SHA-256'}, false, ['sign','verify'])}); }
+// This browser stays unlocked until 30 days pass without a visit. The stored keys work here but cannot be read out.
+const KEEP = 30 * 864e5;
+const store = (mode, run) => new Promise((ok, no) => {
+  const o = indexedDB.open(P + 'keys', 1);
+  o.onupgradeneeded = () => o.result.createObjectStore('keys');
+  o.onerror = () => no(o.error);
+  o.onsuccess = () => { const db = o.result, t = db.transaction('keys', mode), r = run(t.objectStore('keys')); t.oncomplete = () => { db.close(); ok(r.result); }; t.onabort = () => { db.close(); no(t.error); }; };
+});
+const remember = () => store('readwrite', s => s.put({ek, mk, at: Date.now()}, 'site')).catch(() => {});
+const forget = () => store('readwrite', s => s.delete('site')).catch(() => {});
+async function remembered() { const k = await store('readonly', s => s.get('site')).catch(() => null); if (k && Date.now() - k.at < KEEP) return k; if (k) await forget(); return null; }
 async function derive(pw, salt, iter) { const k = await crypto.subtle.importKey('raw', te.encode(pw), 'PBKDF2', false, ['deriveBits']); return new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2', hash:'SHA-256', salt: un(salt), iterations: iter}, k, 512)); }
 const join = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
 async function dec(env) { const iv = un(env.iv), ct = un(env.ct); if (!await crypto.subtle.verify('HMAC', mk, un(env.mac), join(iv, ct))) throw Error('mac'); return td.decode(await crypto.subtle.decrypt({name:'AES-CBC', iv}, ek, ct)); }
@@ -50,19 +62,30 @@ async function open() {
   const t = merge(remote?.data, mine);
   L.removeItem(P + 'token');
   if (!remote) status = 'Could not load your latest changes. Showing what this device last saved.';
-  else if (JSON.stringify(t) !== JSON.stringify(merge(remote.data, null))) await api.saveTracker(t);  window.RADAR = {...JSON.parse(data), tracker0: t, api};
-  S.setItem(P + 'key', b64(raw));
-  $('gate').remove();
+  else if (JSON.stringify(t) !== JSON.stringify(merge(remote.data, null))) await api.saveTracker(t);
+  window.RADAR = {...JSON.parse(data), tracker0: t, api};
+  await remember();
+  $('gate').remove(); $('wait').remove();
   document.body.append(document.createRange().createContextualFragment(html));
 }
 const ready = get('config.json').then(c => cfg = c);
 $('f').onsubmit = async e => {
   e.preventDefault(); $('msg').textContent = 'Opening…';
   try { await ready; } catch { $('msg').textContent = 'Could not load the site files. Check your connection.'; return; }
-  await useKey(await derive($('pw').value, cfg.salt, cfg.iter));
+  await useBytes(await derive($('pw').value, cfg.salt, cfg.iter));
   try { await open(); } catch (x) { $('msg').textContent = x.message === 'mac' ? 'Wrong password.' : 'Could not load: ' + x.message; }
 };
-const k = S.getItem(P + 'key');
-if (k) ready.then(() => useKey(un(k))).then(open).catch(() => S.removeItem(P + 'key'));
+function ask() { $('wait').hidden = true; $('gate').hidden = false; $('pw').focus(); }
+(async () => {
+  const k = await remembered();
+  if (!k) return ask();
+  const slow = setTimeout(() => $('wait').hidden = false, 500);
+  try { await ready; await useKeys(k); await open(); }
+  catch (x) {
+    // Only a key that no longer fits asks for the password again; a bad connection does not.
+    if (x.message === 'mac') { await forget(); ask(); }
+    else { $('wait').textContent = 'Could not load the site. Check your connection and reload.'; $('wait').hidden = false; }
+  } finally { clearTimeout(slow); }
+})();
 })();
 </script></body></html>
