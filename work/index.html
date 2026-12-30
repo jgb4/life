@@ -11,8 +11,8 @@ const S = sessionStorage, L = localStorage, te = new TextEncoder(), td = new Tex
 const un = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); };
 const $ = i => document.getElementById(i);
-let raw, ek, mk, cfg;
-async function useKey(bytes) { raw = bytes; ek = await crypto.subtle.importKey('raw', bytes.slice(0, 32), 'AES-CBC', false, ['encrypt','decrypt']); mk = await crypto.subtle.importKey('raw', bytes.slice(32, 64), {name:'HMAC', hash:'SHA-256'}, false, ['sign','verify']); }
+let raw, ek, mk, auth, cfg;
+async function useKey(bytes) { raw = bytes; ek = await crypto.subtle.importKey('raw', bytes.slice(0, 32), 'AES-CBC', false, ['encrypt','decrypt']); mk = await crypto.subtle.importKey('raw', bytes.slice(32, 64), {name:'HMAC', hash:'SHA-256'}, false, ['sign','verify']); auth = b64(new Uint8Array(await crypto.subtle.sign('HMAC', mk, te.encode('life-work-sync')))); }
 async function derive(pw, salt, iter) { const k = await crypto.subtle.importKey('raw', te.encode(pw), 'PBKDF2', false, ['deriveBits']); return new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2', hash:'SHA-256', salt: un(salt), iterations: iter}, k, 512)); }
 const join = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
 async function dec(env) { const iv = un(env.iv), ct = un(env.ct); if (!await crypto.subtle.verify('HMAC', mk, un(env.mac), join(iv, ct))) throw Error('mac'); return td.decode(await crypto.subtle.decrypt({name:'AES-CBC', iv}, ek, ct)); }
@@ -21,39 +21,36 @@ const get = async f => { const r = await fetch(f + '?t=' + Date.now(), {cache:'n
 
 // Two devices can edit at once: for every item the latest edit wins.
 function merge(a, b) { const o = {apps:{}, firms:{}, hidden:{}}; for (const g in o) { o[g] = {...(a?.[g] || {})}; for (const [k, v] of Object.entries(b?.[g] || {})) if (!o[g][k] || String(v.at) > String(o[g][k].at)) o[g][k] = v; } return o; }
-let token = null, status = '', chain = Promise.resolve();
-const gh = (method, body) => fetch(`https://api.github.com/repos/${cfg.repo}/contents/${cfg.path}${method === 'GET' ? '?t=' + Date.now() : ''}`, {method, cache:'no-store', headers:{Authorization:'Bearer ' + token, Accept:'application/vnd.github+json'}, body: body && JSON.stringify(body)});
-async function pull() { const r = await gh('GET'); if (r.status === 404) return {sha: undefined, data: null}; if (!r.ok) throw Error('GitHub answered ' + r.status); const j = await r.json(); return {sha: j.sha, data: JSON.parse(await dec(JSON.parse(td.decode(un(j.content.replace(/\s/g, ''))))))}; }
+let status = '', chain = Promise.resolve();
+// The server gets a key derived from the password, never the password, and stores only encrypted data.
+const call = (method, body) => fetch(cfg.api + '/tracker', {method, cache:'no-store', signal: AbortSignal.timeout(15000), headers:{Authorization:'Bearer ' + auth, ...(body && {'Content-Type':'application/json'})}, body: body && JSON.stringify(body)});
+async function pull() { const r = await call('GET'); if (!r.ok) throw Error('error ' + r.status); const j = await r.json(); return {rev: j.rev, data: j.data ? JSON.parse(await dec(JSON.parse(j.data))) : null}; }
 async function local(d) { L.setItem(P + 'tracker', JSON.stringify(await enc(JSON.stringify(d)))); }
 async function push(d) {
   await local(d);
-  if (!token) return {text: status = 'Saved on this device only. Connect it to GitHub to save everywhere.'};
-  for (let n = 0; n < 4; n++) {
-    try {
+  try {
+    for (let n = 0; n < 4; n++) {
       const cur = await pull(), all = merge(cur.data, d);
-      const r = await gh('PUT', {message:'Update', content: b64(te.encode(JSON.stringify(await enc(JSON.stringify(all))))), sha: cur.sha});
-      if (r.status === 409 || r.status === 422) continue;
-      if (!r.ok) throw Error('GitHub answered ' + r.status);
-      await local(all); return {data: all, text: status = 'Saved to GitHub at ' + new Date().toLocaleTimeString() + '.'};
-    } catch (e) { return {text: status = 'Saved on this device, but not to GitHub: ' + e.message + '. It will retry on your next change.'}; }
-  }
-  return {text: status = 'Saved on this device. GitHub was busy; it will retry on your next change.'};
+      const r = await call('PUT', {rev: cur.rev, data: JSON.stringify(await enc(JSON.stringify(all)))});
+      if (r.status === 409) continue;
+      if (!r.ok) throw Error('error ' + r.status);
+      await local(all); status = ''; return {data: all, text: status};
+    }
+    throw Error('busy');
+  } catch { return {text: status = 'Your last change is saved only on this device. It will sync on your next change or visit.'}; }
 }
 const api = {
-  status: () => status, hasToken: () => !!token,
-  saveTracker: d => { const copy = JSON.parse(JSON.stringify(d)); return chain = chain.then(() => push(copy)); },
-  setToken: async t => { const old = token; token = t; try { const r = await fetch(`https://api.github.com/repos/${cfg.repo}`, {headers:{Authorization:'Bearer ' + t}}); if (!r.ok) throw Error(r.status); const j = await r.json(); if (!j.permissions?.push) throw Error('no write access'); L.setItem(P + 'token', JSON.stringify(await enc(t))); } catch (e) { token = old; return 'That token did not work for ' + cfg.repo + ' (' + e.message + ').'; } },
-  clearToken: () => { token = null; L.removeItem(P + 'token'); status = 'Saved on this device only.'; },
-  lock: () => { S.removeItem(P + 'key'); location.reload(); }
+  status: () => status,
+  saveTracker: d => { const copy = JSON.parse(JSON.stringify(d)); return chain = chain.then(() => push(copy)); }
 };
 async function open() {
-  const [html, data, remote] = await Promise.all([get('app.enc').then(dec), get('data.enc').then(dec), get('tracker.enc').then(dec).then(JSON.parse)]);
-  let t = remote;
-  try { const l = L.getItem(P + 'tracker'); if (l) t = merge(t, JSON.parse(await dec(JSON.parse(l)))); } catch {}
-  try { const k = L.getItem(P + 'token'); if (k) token = await dec(JSON.parse(k)); } catch {}
-  if (token) try { const p = await pull(); t = merge(t, p.data); status = 'Connected to GitHub.'; } catch (e) { status = 'Could not reach GitHub: ' + e.message; }
-  else status = 'This device is not connected, so changes are saved only here.';
-  window.RADAR = {...JSON.parse(data), tracker0: t, api};
+  const [html, data, remote] = await Promise.all([get('app.enc').then(dec), get('data.enc').then(dec), pull().catch(() => null)]);
+  let mine = null;
+  try { const l = L.getItem(P + 'tracker'); if (l) mine = JSON.parse(await dec(JSON.parse(l))); } catch {}
+  const t = merge(remote?.data, mine);
+  L.removeItem(P + 'token');
+  if (!remote) status = 'Could not load your latest changes. Showing what this device last saved.';
+  else if (JSON.stringify(t) !== JSON.stringify(merge(remote.data, null))) await api.saveTracker(t);  window.RADAR = {...JSON.parse(data), tracker0: t, api};
   S.setItem(P + 'key', b64(raw));
   $('gate').remove();
   document.body.append(document.createRange().createContextualFragment(html));
